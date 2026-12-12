@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-from typing import Any, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 import aiohttp
 from loguru import logger
@@ -73,16 +73,51 @@ class GoofishImClient(ImTokenMixin, ImTransportMixin):
         # 后到的请求发现代次已变化即直接复用新连接，不再重复断连
         self._conn_generation: int = 0
         self._reconnect_lock: asyncio.Lock = asyncio.Lock()
+        self.reconnect_enabled = True
         # 后台任务
         self._recv_task: Optional[asyncio.Task] = None
         self._heartbeat_task: Optional[asyncio.Task] = None
 
         # 推送消息回调列表（用于向前端 WebSocket 转发实时消息）
         self._push_callbacks: List = []
+        self.on_disconnect: Optional[Callable[[], Awaitable[None]]] = None
 
     # ==================== 连接管理 ====================
 
+    def update_account_context(self, account_row_id: int, cookies_str: str):
+        """重连前更新数据库中的账号行和 Cookie，避免复用已被续期替换的旧凭据。"""
+        self.account_row_id = account_row_id
+        self.cookies_str = cookies_str
+        self.cookies = trans_cookies(cookies_str)
+        myid = self.cookies.get("unb", "")
+        if myid != self.myid:
+            self.device_id = generate_device_id(myid)
+        self.myid = myid
+
     async def connect(self) -> bool:
+        """连接 IM；注册时 Token 被拒绝则作废该缓存并重试一次。"""
+        for attempt in range(2):
+            try:
+                return await self._connect_once()
+            except ImRequestRejected as e:
+                if attempt == 0 and str(e.code) == "401":
+                    logger.warning(
+                        f"【{self.account_id}】IM注册被拒(code=401)，"
+                        "作废当前Token缓存并重试一次"
+                    )
+                    try:
+                        await self._mark_cached_token_expired()
+                    except Exception as cache_error:
+                        logger.error(
+                            f"【{self.account_id}】作废Token缓存失败，停止重试: {cache_error}"
+                        )
+                        return False
+                    continue
+                logger.error(f"【{self.account_id}】IM注册失败: {e}")
+                return False
+        return False
+
+    async def _connect_once(self) -> bool:
         """
         建立连接：获取Token -> 连接WebSocket -> 注册
 
@@ -150,6 +185,12 @@ class GoofishImClient(ImTokenMixin, ImTransportMixin):
 
             return True
 
+        except asyncio.CancelledError:
+            await self.disconnect()
+            raise
+        except ImRequestRejected:
+            await self.disconnect()
+            raise
         except Exception as e:
             logger.error(f"【{self.account_id}】IM连接失败: {e}")
             await self.disconnect()

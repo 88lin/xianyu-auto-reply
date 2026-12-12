@@ -24,9 +24,8 @@ TOKEN_INVALID_LWP_CODES = (400,)
 
 
 class ImRequestRejected(Exception):
-    """IM LWP 请求被服务端拒绝（响应 code 非 200 且不带 body）
+    """IM LWP 请求被服务端拒绝，携带响应 code 供调用方分类处理。
 
-    携带服务端返回的 code，供上层区分「Token/连接失效(400)」与其它拒绝原因。
     继承 Exception，原有 `except Exception` 的调用方行为不变。
     """
 
@@ -64,17 +63,15 @@ class ImTransportMixin:
             },
         }
 
-        try:
-            reg_response = await self._send_and_wait(reg_mid, reg_msg, timeout=5)
-            reg_code = reg_response.get("code", 0)
-            logger.info(
-                f"【{self.account_id}】注册响应: code={reg_code}, "
-                f"body={json.dumps(reg_response.get('body', {}), ensure_ascii=False)[:200]}"
-            )
-            if reg_code != 200:
-                logger.warning(f"【{self.account_id}】注册返回非200: {reg_code}")
-        except Exception as e:
-            logger.warning(f"【{self.account_id}】等待注册响应异常: {e}，继续尝试")
+        reg_response = await self._send_and_wait(reg_mid, reg_msg, timeout=5)
+        reg_code = reg_response.get("code", 0)
+        logger.info(
+            f"【{self.account_id}】注册响应: code={reg_code}, "
+            f"body={json.dumps(reg_response.get('body', {}), ensure_ascii=False)[:200]}"
+        )
+        if reg_code != 200:
+            logger.warning(f"【{self.account_id}】注册返回非200: {reg_code}")
+            raise ImRequestRejected(f"IM注册返回非200: {reg_code}", reg_code)
 
         # 发送 ackDiff
         current_time = int(time.time() * 1000)
@@ -149,6 +146,9 @@ class ImTransportMixin:
             是否已具备可用连接（已由其它请求完成重连时也返回 True）
         """
         async with self._reconnect_lock:
+            # 已停止的客户端可能仍被旧 HTTP 请求持有，不允许重建游离于管理器的连接。
+            if not self.reconnect_enabled:
+                return False
             # 已有其它并发请求完成重连：直接复用新连接，不重复断连
             if self._conn_generation != seen_generation:
                 logger.info(f"【{self.account_id}】IM 连接已被其它请求重建，直接复用")
@@ -225,6 +225,7 @@ class ImTransportMixin:
 
     async def _recv_loop(self):
         """后台消息接收循环"""
+        unexpected_disconnect = True
         try:
             async for ws_msg in self._ws:
                 if ws_msg.type == aiohttp.WSMsgType.TEXT:
@@ -245,10 +246,22 @@ class ImTransportMixin:
                     logger.warning(f"【{self.account_id}】WebSocket连接已关闭")
                     self._connected = False
         except asyncio.CancelledError:
-            pass
+            unexpected_disconnect = False
         except Exception as e:
             logger.error(f"【{self.account_id}】消息接收异常: {e}")
             self._connected = False
+        finally:
+            if unexpected_disconnect:
+                self._connected = False
+                self._registered = False
+                for future in list(self._pending.values()):
+                    if not future.done():
+                        future.set_exception(Exception("连接已断开"))
+                if self.on_disconnect is not None:
+                    try:
+                        await self.on_disconnect()
+                    except Exception:
+                        logger.exception(f"【{self.account_id}】通知聊天订阅离线失败")
 
     def add_push_callback(self, callback):
         """注册推送消息回调（用于向前端转发实时消息）

@@ -25,8 +25,10 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from loguru import logger
 from fastapi.responses import JSONResponse
+from starlette.types import ASGIApp
 
 from app.core.config import get_settings
+from app.core.public_error_response import PublicDatabaseErrorMiddleware
 from app.core.qrcode_files import STATIC_ROOT, QrcodeStaticFiles
 from app.services.db_backup_log_service import DbBackupLogService
 from app.services.system_setting_service import SystemSettingService
@@ -256,8 +258,17 @@ async def stop_goofish_crawl_jobs():
         logger.error(f"停止 Goofish 定时采集任务失败: {e}")
 
 
-# 创建FastAPI应用
-app = FastAPI(
+class BackendWebApp(FastAPI):
+    """在应用异常处理中间件外记录实际发出的 HTTP 响应。"""
+
+    def build_middleware_stack(self) -> ASGIApp:
+        """返回含统一访问日志的 ASGI 栈，覆盖正常响应及全局异常响应。"""
+        return RequestOriginLoggingMiddleware(
+            PublicDatabaseErrorMiddleware(super().build_middleware_stack())
+        )
+
+
+app = BackendWebApp(
     title=settings.project_name,
     version=settings.version,
     lifespan=lifespan,
@@ -271,7 +282,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-app.add_middleware(RequestOriginLoggingMiddleware)
 
 # 静态资源和二维码上传使用同一个配置目录。
 STATIC_ROOT.mkdir(parents=True, exist_ok=True)
@@ -334,7 +344,7 @@ async def http_exception_handler(request: Request, exc: HTTPException):
         content={
             "success": False,
             "code": exc.status_code,
-            "message": exc.detail,
+            "message": get_public_database_error_message(str(exc.detail)) or exc.detail,
             "data": None,
         },
     )
@@ -400,7 +410,7 @@ async def global_exception_handler(request, exc):
             content={
                 "success": False,
                 "code": exc.status_code,
-                "message": exc.detail,
+                "message": get_public_database_error_message(str(exc.detail)) or exc.detail,
                 "data": None,
             },
         )
@@ -414,7 +424,7 @@ async def global_exception_handler(request, exc):
         content={
             "success": False,
             "code": 500,
-            "message": public_error_message or f"服务器内部错误: {str(exc)}",
+            "message": public_error_message or "服务器内部错误，请稍后重试",
             "data": None,
         },
     )
@@ -434,6 +444,7 @@ def run_server():
         reload=False,
         proxy_headers=False,
         log_level=settings.log_level.lower(),
-        # 保留公共日志工具配置，确保 Uvicorn 日志也进入普通日志和 error.log。
+        # 访问日志由外层 ASGI 中间件统一记录，避免 Uvicorn 重复输出原始查询串。
+        access_log=False,
         log_config=None,
     )

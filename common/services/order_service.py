@@ -21,6 +21,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from loguru import logger
 
+from common.db.account_query_conditions import order_has_account
 from common.models.xy_order import XYOrder
 from common.models.xy_catalog_item import XYCatalogItem
 from common.models.auto_reply_message_log import XYAutoReplyMessageLog
@@ -111,6 +112,7 @@ class OrderService:
         delivery_send_status: str | None = None,
         page: int = 1,
         page_size: int = 20,
+        require_existing_account: bool = False,
     ) -> tuple[list[XYOrder], int, Dict[str, str]]:
         """获取订单列表（分页），支持多条件筛选
         
@@ -129,13 +131,15 @@ class OrderService:
             delivery_send_status: 关联自动发货消息日志的发送状态筛选（success/failed/unknown/timeout）
             page: 页码
             page_size: 每页数量
+            require_existing_account: 网页订单管理仅查看所属账号仍存在的订单。
             
         Returns:
             (订单列表, 总数, 商品标题字典)
         """
         from sqlalchemy import and_, or_
         
-        base_stmt = select(XYOrder)
+        account_conditions = (order_has_account(),) if require_existing_account else ()
+        base_stmt = select(XYOrder).where(*account_conditions)
         conditions = []
         
         if owner_id is not None:
@@ -210,7 +214,7 @@ class OrderService:
             base_stmt = base_stmt.where(and_(*conditions))
         
         # 查询总数：直接基于条件统计，避免把整表 SELECT 包进子查询
-        count_stmt = select(func.count(XYOrder.id))
+        count_stmt = select(func.count(XYOrder.id)).where(*account_conditions)
         if conditions:
             count_stmt = count_stmt.where(and_(*conditions))
         total_result = await self.session.execute(count_stmt)
@@ -225,6 +229,7 @@ class OrderService:
             # 包含页尾同一时间的全部记录，由主键决定它们在当前页的位置。
             page_end_time = (
                 select(XYOrder.placed_at)
+                .where(*account_conditions)
                 .order_by(XYOrder.placed_at.desc())
                 .offset(offset + page_size - 1).limit(1)
                 .correlate(None).scalar_subquery()
@@ -293,9 +298,13 @@ class OrderService:
 
         return result_map
 
-    async def get_order_by_id(self, order_no: str) -> Optional[XYOrder]:
-        """根据订单号获取订单"""
+    async def get_order_by_id(
+        self, order_no: str, *, require_existing_account: bool = False,
+    ) -> Optional[XYOrder]:
+        """按订单号返回订单；网页查询可限定所属账号存在，历史查询默认保持原行为。"""
         stmt = select(XYOrder).where(XYOrder.order_no == order_no)
+        if require_existing_account:
+            stmt = stmt.where(order_has_account())
         result = await self.session.execute(stmt)
         return result.scalars().first()
 
@@ -847,6 +856,7 @@ class OrderService:
         account,
         query_code: str = "ALL",
         max_pages: int | None = None,
+        force_full_scan: bool = False,
     ) -> dict:
         """获取闲鱼卖家已售订单并同步到数据库（账号级加锁入口）
 
@@ -860,6 +870,7 @@ class OrderService:
             query_code: 闲鱼订单查询类型，"ALL"=全部订单，"NOT_SHIP"=待发货订单
             max_pages: 最大拉取页数；None 表示按 totalCount 翻页直到结束，
                        传入正整数则最多只拉该页数（如待发货任务只拉 1 页）
+            force_full_scan: True 时完整扫描 totalCount 对应页数，不因页内订单已存在或 nextPage 异常提前结束
 
         Returns:
             { total_fetched, new_inserted, updated, failed, errors }
@@ -885,7 +896,7 @@ class OrderService:
                         'errors': ['账号同步锁被占用，已跳过'],
                     }
                 return await self._fetch_xianyu_orders_impl(
-                    account, query_code, max_pages
+                    account, query_code, max_pages, force_full_scan
                 )
         except Exception as e:
             # Redis 不可用等异常时降级为无锁执行，靠唯一约束兜底防止重复插入
@@ -894,7 +905,7 @@ class OrderService:
                 f"降级无锁执行（依赖唯一约束兜底）: {e}"
             )
             return await self._fetch_xianyu_orders_impl(
-                account, query_code, max_pages
+                account, query_code, max_pages, force_full_scan
             )
 
     async def _fetch_xianyu_orders_impl(
@@ -902,6 +913,7 @@ class OrderService:
         account,
         query_code: str = "ALL",
         max_pages: int | None = None,
+        force_full_scan: bool = False,
     ) -> dict:
         """获取闲鱼卖家已售订单并同步到数据库（实际实现，调用方需已持有账号锁）
         
@@ -910,6 +922,7 @@ class OrderService:
             query_code: 闲鱼订单查询类型，"ALL"=全部订单，"NOT_SHIP"=待发货订单
             max_pages: 最大拉取页数；None 表示按 totalCount 翻页直到结束，
                        传入正整数则最多只拉该页数（如待发货任务只拉 1 页）
+            force_full_scan: True 时跳过“整页已存在”早停，并按 totalCount 扫描所有页
             
         Returns:
             { total_fetched, new_inserted, updated, failed, errors }
@@ -1000,7 +1013,12 @@ class OrderService:
             next_page = page_data.get('next_page', False)
 
             if not items:
-                logger.info(f"获取闲鱼订单: 第{page}/{total_pages}页无数据，结束获取")
+                message = f"获取闲鱼订单: 第{page}/{total_pages}页无数据，结束获取"
+                logger.info(message)
+                if force_full_scan and total_count > (page - 1) * self._XIANYU_ORDER_PAGE_SIZE:
+                    error = f"第{page}/{total_pages}页无数据，全量同步未完成"
+                    errors.append(error)
+                    logger.warning(f"获取闲鱼订单: {error}")
                 break
 
             parsed_items = []
@@ -1074,12 +1092,19 @@ class OrderService:
 
             # 仅当本页全部订单已存在且无状态变更时才停止翻页；
             # 若有订单被更新（如退款导致状态变更），需继续翻页以免遗漏更早订单的状态变化。
-            if page_all_existing and page_updated == 0:
+            if page_all_existing and page_updated == 0 and not force_full_scan:
                 logger.info(f"获取闲鱼订单: 第{page}页订单已全部存在且无状态变更，停止继续获取更早页")
                 break
 
-            if not next_page or page >= total_pages:
+            if page >= total_pages:
                 break
+            if not next_page and not force_full_scan:
+                break
+            if not next_page and force_full_scan:
+                logger.warning(
+                    f"获取闲鱼订单: 第{page}页 nextPage=false，但 totalCount 预计还有"
+                    f"{total_pages - page}页，全量同步继续按总数翻页"
+                )
 
             await asyncio.sleep(1.5)
 
@@ -1233,7 +1258,11 @@ class OrderService:
         
         module = res_json.get('data', {}).get('module', {})
         items = module.get('items', [])
-        next_page = module.get('nextPage', 'false') == 'true'
+        next_page_value = module.get('nextPage', False)
+        next_page = (
+            next_page_value is True
+            or str(next_page_value).strip().lower() in {'true', '1'}
+        )
         total_count = int(module.get('totalCount', '0'))
         
         return {

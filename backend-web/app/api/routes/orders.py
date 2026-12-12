@@ -103,6 +103,7 @@ async def list_orders(
             delivery_send_status=delivery_send_status,
             page=page,
             page_size=page_size,
+            require_existing_account=True,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -217,7 +218,8 @@ async def fetch_xianyu_orders(
     for account in accounts:
         try:
             logger.info(f"开始同步闲鱼订单: account_id={account.account_id}")
-            result = await order_service.fetch_xianyu_orders(account)
+            # 人工补齐订单时必须遍历 totalCount 的所有页；已有页不能证明后续没有漏单。
+            result = await order_service.fetch_xianyu_orders(account, force_full_scan=True)
             total_fetched += result.get("total_fetched", 0)
             new_inserted += result.get("new_inserted", 0)
             updated += result.get("updated", 0)
@@ -250,7 +252,7 @@ async def get_order_detail(
     order_service: OrderService = Depends(deps.get_order_service),
 ):
     """获取订单详情，管理员可查看所有订单"""
-    order = await order_service.get_order_by_id(order_no)
+    order = await order_service.get_order_by_id(order_no, require_existing_account=True)
     if not order:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="订单不存在")
 
@@ -262,7 +264,9 @@ async def get_order_detail(
     if refresh and order.account_id:
         try:
             account_result = await order_service.session.execute(
-                order_select(XYAccount).where(XYAccount.account_id == order.account_id)
+                order_select(XYAccount).where(
+                    XYAccount.account_id == order.account_id, XYAccount.owner_id == order.owner_id,
+                )
             )
             account = account_result.scalar_one_or_none()
             if account and account.cookie:
@@ -272,9 +276,11 @@ async def get_order_detail(
                     buyer_id=order.buyer_id,
                 )
                 order_service.session.expire_all()
-                order = await order_service.get_order_by_id(order_no)
+                order = await order_service.get_order_by_id(order_no, require_existing_account=True)
         except Exception as e:
             logger.warning(f"刷新订单详情失败，返回本地数据: order_no={order_no}, error={e}")
+        if order is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="订单不存在")
 
     spec_parts = [part for part in [order.spec_name, order.spec_value] if part]
     sku_info = " / ".join(spec_parts) if spec_parts else None
